@@ -1,0 +1,111 @@
+name: APK build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: unzip project
+        run: |
+          set -e
+          ZIP=$(ls *.zip | head -1)
+          echo "zip: $ZIP"
+          unzip -q -o "$ZIP" -d _src
+          ROOT=$(dirname "$(find _src -name settings.gradle | head -1)")
+          if [ -z "$ROOT" ]; then echo "project not found"; exit 1; fi
+          echo "PROJ=$ROOT" >> "$GITHUB_ENV"
+          echo "project root: $ROOT"
+          ls -la "$ROOT"
+
+      - name: setup jdk 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-v1
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: vendor libs (optional)
+        continue-on-error: true
+        run: |
+          set +e
+          VENDOR="$PROJ/app/src/main/assets/www/vendor"
+          mkdir -p "$VENDOR"
+          fetch () {
+            echo "  -> $2"
+            curl -fsSL --retry 3 --max-time 120 -o "$VENDOR/$2" "$1" || { echo "     download failed"; rm -f "$VENDOR/$2"; return; }
+            SIZE=$(stat -c%s "$VENDOR/$2")
+            if [ "$SIZE" -lt "$3" ]; then echo "     too small ($SIZE)"; rm -f "$VENDOR/$2"; return; fi
+            if ! grep -qF "$4" "$VENDOR/$2"; then echo "     content check failed"; rm -f "$VENDOR/$2"; return; fi
+            echo "     OK ($SIZE bytes)"
+          }
+          fetch https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js        pdf.min.js        200000 "pdfjsLib"
+          fetch https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js pdf.worker.min.js 500000 "pdfjs"
+          fetch https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js         jszip.min.js       80000 "JSZip"
+          ls -la "$VENDOR" || true
+          exit 0
+
+      - name: check web assets
+        run: |
+          set -e
+          test -f "$PROJ/app/src/main/assets/www/index.html"
+          test -f "$PROJ/app/src/main/assets/www/android-bridge.js"
+          grep -q 'android-bridge.js' "$PROJ/app/src/main/assets/www/index.html"
+          echo "web assets OK"
+
+      - name: build
+        run: |
+          set -e
+          cd "$PROJ"
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease assembleDebug
+
+      - name: collect apk
+        run: |
+          set -e
+          mkdir -p out
+          REL=$(find "$PROJ/app/build/outputs/apk/release" -name "*.apk" | head -1)
+          DBG=$(find "$PROJ/app/build/outputs/apk/debug"   -name "*.apk" | head -1)
+          VER=$(grep -oP 'versionName\s+"\K[^"]+' "$PROJ/app/build.gradle")
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          cp "$REL" "out/hyunjang-memo-${VER}.apk"
+          cp "$DBG" "out/hyunjang-memo-${VER}-debug.apk"
+          unzip -l "$REL" | grep -q "assets/www/index.html"
+          unzip -l "$REL" | grep -q "assets/www/android-bridge.js"
+          unzip -l "$REL" | grep "assets/www" || true
+          ls -la out
+
+      - name: upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyunjang-memo-apk
+          path: out/*.apk
+          retention-days: 90
+
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VER}-${GITHUB_RUN_NUMBER}"
+          NOTES="Install hyunjang-memo-${VER}.apk on your phone."
+          gh release create "$TAG" out/*.apk \
+            --title "hyunjang-memo ${VER} (build ${GITHUB_RUN_NUMBER})" --notes "$NOTES" \
+            || gh release upload "$TAG" out/*.apk --clobber
